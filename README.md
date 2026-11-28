@@ -18,24 +18,12 @@ Install the application and development dependencies:
 uv sync
 ```
 
-Create the development and test databases in PostgreSQL. On a fresh database,
-`sql/setup.sql` creates the `customers` table and adds sample records. Do not
-rerun it against an existing database.
-
-Registration adds `users` through the separate, additive `sql/create_users.sql`.
-Run this script once in each development and dedicated test database using
-your PostgreSQL client, for example:
-
-```bash
-psql -h localhost -U postgres -d customer_api -v ON_ERROR_STOP=1 -f sql/create_users.sql
-psql -h localhost -U postgres -d customer_api_test -v ON_ERROR_STOP=1 -f sql/create_users.sql
-```
-
-These commands prompt for credentials when needed; do not put passwords in
-command lines. The script creates only the new table and unique index inside
-a transaction, without changing customer records. It deliberately fails if
-`users` already exists rather than silently accepting an incompatible schema.
-No migration framework or automatic startup DDL is configured.
+Create separate development and test databases in PostgreSQL, then use the
+Alembic process below to create their tables. Existing databases must use the
+verified onboarding process instead. The original `sql/setup.sql` (which also
+seeds customers) and `sql/create_users.sql` remain historical schema references;
+do not run them alongside migrations or rerun them against existing tables.
+There is no automatic startup DDL.
 
 Create a `.env` file in the project root:
 
@@ -93,6 +81,121 @@ underscores or hyphens), different from `DATABASE_URL`. Names such as
 URL path misleading. The guard checks the connected database identity and required
 tables before fixtures write data. Use a dedicated test database even when these
 checks pass; a name check cannot establish that a database contains disposable data.
+
+## Database migrations
+
+`alembic.ini` locates `migrations/`. Its `env.py` loads the cached settings from
+`app/core/config.py` and imports both ORM models into `Base.metadata`. It uses
+the existing `DATABASE_URL`, synchronous psycopg connections and transactional
+PostgreSQL DDL. No URL or credentials are stored in Alembic files. Alembic is a
+runtime dependency so migrations can run in deployment environments.
+
+All online Alembic commands require independently confirmed database, host and
+port arguments. They must match the configured URL; the live database name and
+`public` schema are checked before writes. Routing/search-path URL overrides are
+rejected and the migration search path is pinned to `public`. These checks catch
+target mistakes, but cannot prove that a named database contains disposable data
+or that a host alias identifies the intended server. Verify the server and data
+ownership in your PostgreSQL client first. Never copy expected values blindly
+from an unverified environment. Keep passwords in local configuration or a secret
+manager, and avoid SQL echo logging or verbose tracebacks that expose secrets.
+Offline `--sql` execution is disabled because it cannot verify a live target.
+
+### Fresh databases
+
+Create an empty database through your PostgreSQL administration tool. For local
+development, for example (the database must not already exist):
+
+```bash
+createdb -h localhost -U postgres customer_api
+```
+
+Configure `DATABASE_URL` for this database, confirm its identity, then run:
+
+```bash
+uv run alembic -x database=customer_api -x host=localhost -x port=5432 upgrade head
+uv run alembic -x database=customer_api -x host=localhost -x port=5432 current
+uv run alembic -x database=customer_api -x host=localhost -x port=5432 check
+```
+
+Baseline `0001_existing_schema` creates `customers`, `users`, the user ID SERIAL
+sequence and unique `lower(email)` index, plus Alembic's version table. It seeds
+no rows and refuses to create the baseline if any application tables already
+exist. Customer IDs remain caller supplied. Historical column lengths (50 and
+254), defaults, nullability and keys match the original SQL scripts and models.
+
+### Existing databases: verify before stamping
+
+Take a backup, confirm the intended database/server, and arrange a maintenance
+window with no concurrent schema changes. Do **not** run the baseline upgrade
+against existing tables. Inspect the schema against both historical SQL scripts
+and the baseline revision: both tables, all columns/types/lengths, nullability,
+primary keys, `users.id` SERIAL default/sequence, active/timestamp defaults, and
+the unique `lower(email)` index must match. Customers must have no ID sequence.
+Resolve partial setup or differences through a separately reviewed, data
+preserving change; do not drop tables or claim a revision that was never applied.
+
+Only after this verification, onboard an unversioned matching development
+database using the exact baseline revision:
+
+```bash
+uv run alembic -x database=customer_api -x host=localhost -x port=5432 stamp 0001_existing_schema
+uv run alembic -x database=customer_api -x host=localhost -x port=5432 current
+uv run alembic -x database=customer_api -x host=localhost -x port=5432 check
+```
+
+`stamp` records history without running table creation or changing application
+rows. The verifier uses the frozen baseline metadata, so later ORM changes do
+not redefine the historical schema. It verifies the schema inside the same
+transaction before allowing the stamp to commit. Missing/extra tables, column,
+index or default differences, unexpected primary/check/foreign-key constraints or ID generation
+differences reject onboarding and roll back version-table writes. Extra public
+tables require review rather than being silently ignored. Stamping an empty
+database is rejected. Existing version history cannot be rewritten, and
+`stamp --purge` is disabled. Do not use `stamp head` to skip future migrations.
+The verifier checks structural compatibility, not every PostgreSQL feature
+(such as triggers, privileges or row security); manual review remains required.
+Baseline downgrade is deliberately disabled to preserve data.
+
+### Future migrations
+
+After changing models in a future task, generate a candidate revision against a
+verified development database already at the current head:
+
+```bash
+uv run alembic -x database=customer_api -x host=localhost -x port=5432 revision --autogenerate -m "describe schema change"
+```
+
+Review generated operations and data preservation before applying them; schema
+autogeneration is not a substitute for review. Test on an isolated database,
+back up the intended target, then use `upgrade head`, `current` and `check` with
+the same explicit target arguments. Never edit a revision already applied in
+another environment. The template requires a separately reviewed downgrade plan.
+
+### Dedicated test database precautions
+
+Create `customer_api_test` separately. In a separate shell, explicitly set
+`DATABASE_URL` to the local `TEST_DATABASE_URL` value before running Alembic with
+`-x database=customer_api_test -x host=localhost -x port=5432`. Alembic deliberately
+does not load `.env.test` or select `TEST_DATABASE_URL` automatically. Use
+`upgrade head` for a fresh test database, or verified baseline `stamp` for a
+matching existing one. Close that shell afterward so the test URL cannot leak
+into normal development commands. Never change the main `.env` to point at the
+test database: API test guards require separate runtime and test database names.
+
+Migration unit checks can run without a live database:
+
+```bash
+uv run pytest migration_tests/test_migrations.py
+```
+
+PostgreSQL migration checks use `.env.test`, the existing test URL safety guard,
+and live identity checks. They create temporary schemas and test version stamping
+inside transactions that are always rolled back; they never drop existing tables
+or commit migrations. Two onboarding tests skip if the test database already
+has an Alembic version table; point `.env.test` at a separate unversioned,
+matching test database to exercise those checks. Never remove a version table
+to make a test run. The complete suite includes the migration checks.
 
 ## Running the API
 
@@ -350,6 +453,8 @@ failures, validation secrecy, Unicode normalisation and invalid configuration.
 |-- sql/
 |   |-- create_users.sql       # Additive users table setup
 |   `-- setup.sql              # Customer table and sample data
+|-- migrations/                # Alembic environment, safety checks and revisions
+|-- migration_tests/           # Independent unit and rollback-only PostgreSQL checks
 |-- tests/
 |   |-- conftest.py            # Test database configuration
 |   |-- test_registration.py   # Registration and password tests
@@ -358,6 +463,7 @@ failures, validation secrecy, Unicode normalisation and invalid configuration.
 |-- .env                       # Local application configuration
 |-- .env.test                  # Local test configuration
 |-- pyproject.toml             # Dependencies and tool configuration
+|-- alembic.ini                # Migration location; no database credentials
 |-- uv.lock                    # Locked dependencies
 `-- README.md
 ```

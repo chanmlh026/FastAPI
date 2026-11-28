@@ -2,6 +2,7 @@
 __pycache__/
 .env
 env.py
+!migrations/env.py
 .pytest_cache/
 .env.test
 interview_study_copy/
