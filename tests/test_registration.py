@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.auth.models import UserModel
+from app.auth.constants import ApprovalStatus, UserRole
 from app.auth.passwords import hash_password, verify_password
 from app.auth.schemas import UserCreate
 from app.auth.service import register_user
@@ -50,6 +51,8 @@ def test_registration_persists_safe_user(client, db_session):
     user = db_session.get(UserModel, body["id"])
     assert user.email == EMAIL
     assert user.is_active is True
+    assert user.role is UserRole.EMPLOYEE
+    assert user.approval_status is ApprovalStatus.PENDING
     assert user.created_at.utcoffset() is not None
     assert user.password_hash != PASSWORD
     assert user.password_hash.startswith("$argon2id$")
@@ -57,6 +60,25 @@ def test_registration_persists_safe_user(client, db_session):
     assert not verify_password("incorrect password", user.password_hash)
     assert PASSWORD not in response.text
     assert user.password_hash not in response.text
+
+
+def test_public_registration_cannot_assign_role_or_approval(client, db_session):
+    response = client.post(
+        "/auth/register",
+        json={
+            "email": EMAIL,
+            "password": PASSWORD,
+            "role": "admin",
+            "approval_status": "approved",
+        },
+    )
+    assert response.status_code == status.HTTP_201_CREATED
+    assert set(response.json()) == {"id", "email"}
+    user = db_session.get(UserModel, response.json()["id"])
+    assert user.role is UserRole.EMPLOYEE
+    assert user.approval_status is ApprovalStatus.PENDING
+    request_fields = app.openapi()["components"]["schemas"]["UserCreate"]["properties"]
+    assert set(request_fields) == {"email", "password"}
 
 
 def test_hashes_use_random_salts():

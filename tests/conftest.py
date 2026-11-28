@@ -35,6 +35,13 @@ def confirm_test_database():
             pytest.exit(
                 "Create customers and users in the dedicated test database first."
             )
+        user_columns = {
+            column["name"] for column in inspect(connection).get_columns("users")
+        }
+        if not {"role", "approval_status"}.issubset(user_columns):
+            pytest.exit(
+                "Upgrade the dedicated test database to the latest revision first."
+            )
 
 
 @pytest.fixture(autouse=True)

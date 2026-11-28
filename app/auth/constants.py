@@ -1,3 +1,17 @@
+from enum import StrEnum
+
+
+class UserRole(StrEnum):
+    EMPLOYEE = "employee"
+    ADMIN = "admin"
+
+
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
 # Application storage limit in characters; email-validator also checks protocol lengths.
 MAX_EMAIL_LENGTH = 254
 MIN_PASSWORD_LENGTH = 15  # NIST minimum recommendation (15 characters)
