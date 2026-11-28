@@ -1,9 +1,14 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Index, String, Text, func, true
+from sqlalchemy import Boolean, DateTime, Enum, Index, String, Text, func, true
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.auth.constants import EMAIL_UNIQUE_INDEX, MAX_EMAIL_LENGTH
+from app.auth.constants import (
+    ApprovalStatus,
+    EMAIL_UNIQUE_INDEX,
+    MAX_EMAIL_LENGTH,
+    UserRole,
+)
 from app.db.database import Base
 
 
@@ -18,6 +23,30 @@ class UserModel(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    role: Mapped[UserRole] = mapped_column(
+        Enum(
+            UserRole,
+            native_enum=False,
+            create_constraint=True,
+            name="ck_users_role",
+            values_callable=lambda enum: [value.value for value in enum],
+        ),
+        nullable=False,
+        default=UserRole.EMPLOYEE,
+        server_default=UserRole.EMPLOYEE.value,
+    )
+    approval_status: Mapped[ApprovalStatus] = mapped_column(
+        Enum(
+            ApprovalStatus,
+            native_enum=False,
+            create_constraint=True,
+            name="ck_users_approval_status",
+            values_callable=lambda enum: [value.value for value in enum],
+        ),
+        nullable=False,
+        default=ApprovalStatus.PENDING,
+        server_default=ApprovalStatus.PENDING.value,
     )
 
     __table_args__ = (Index(EMAIL_UNIQUE_INDEX, func.lower(email), unique=True),)

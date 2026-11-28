@@ -23,7 +23,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
     responses={status.HTTP_409_CONFLICT: {"description": "Email already registered"}},
 )
 def register(user: UserCreate, db: Annotated[Session, Depends(get_db)]):
-    """Create an account. Email uniqueness is case-insensitive. No login token is issued."""
+    """Create a pending employee. Email uniqueness is case-insensitive; no token is issued."""
     try:
         return register_user(db, user)
     except EmailAlreadyRegistered:
@@ -47,7 +47,7 @@ def login(
     db: Annotated[Session, Depends(get_db)],
     response: Response,
 ):
-    """Authenticate an active user and issue an HS256 access token. No customer protection yet."""
+    """Issue an HS256 token to an active, approved user. No customer protection yet."""
     try:
         token = login_user(db, credentials)
     except InvalidCredentials:

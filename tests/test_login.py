@@ -10,7 +10,12 @@ from pydantic import SecretStr
 from sqlalchemy import func, select
 
 from app.auth import service, tokens
-from app.auth.constants import JWT_ALGORITHM, MAX_PASSWORD_LENGTH
+from app.auth.constants import (
+    ApprovalStatus,
+    JWT_ALGORITHM,
+    MAX_PASSWORD_LENGTH,
+    UserRole,
+)
 from app.auth.models import UserModel
 from app.auth.schemas import TokenResponse, UserLogin
 from app.core import config
@@ -59,7 +64,10 @@ def user(client, db_session):
         "/auth/register", json={"email": EMAIL, "password": PASSWORD}
     )
     assert response.status_code == status.HTTP_201_CREATED
-    return db_session.get(UserModel, response.json()["id"])
+    user = db_session.get(UserModel, response.json()["id"])
+    user.approval_status = ApprovalStatus.APPROVED
+    db_session.commit()
+    return user
 
 
 def decode_token(token):
@@ -72,7 +80,10 @@ def decode_token(token):
     )
 
 
-def test_login_issues_signed_token(client, user, caplog):
+@pytest.mark.parametrize("role", list(UserRole))
+def test_login_issues_signed_token(client, user, caplog, db_session, role):
+    user.role = role
+    db_session.commit()
     before = datetime.now(UTC)
     response = client.post("/auth/login", json={"email": EMAIL, "password": PASSWORD})
     after = datetime.now(UTC)
@@ -104,10 +115,25 @@ def test_login_issues_signed_token(client, user, caplog):
     assert body["access_token"] not in repr(TokenResponse(**body))
 
 
-@pytest.mark.parametrize("failure", ["password", "unknown", "inactive", "corrupt_hash"])
+@pytest.mark.parametrize(
+    "failure",
+    ["password", "unknown", "inactive", "corrupt_hash", "pending", "rejected"],
+)
 def test_login_failures_are_generic_and_do_not_write(
-    client, user, db_session, failure, caplog
+    client, user, db_session, failure, caplog, monkeypatch
 ):
+    def unexpected_token(*args):
+        pytest.fail("Ineligible login must never issue a JWT.")
+
+    monkeypatch.setattr(service, "create_access_token", unexpected_token)
+    calls = []
+    verify = service.verify_password
+
+    def observed_verify(password, password_hash):
+        calls.append(password_hash)
+        return verify(password, password_hash)
+
+    monkeypatch.setattr(service, "verify_password", observed_verify)
     email, password = EMAIL, PASSWORD
     if failure == "password":
         password = "incorrect"
@@ -116,16 +142,36 @@ def test_login_failures_are_generic_and_do_not_write(
     elif failure == "inactive":
         user.is_active = False
         db_session.commit()
+    elif failure in {"pending", "rejected"}:
+        user.approval_status = ApprovalStatus(failure)
+        db_session.commit()
     else:
         user.password_hash = "invalid hash"
         db_session.commit()
-    snapshot = (user.email, user.password_hash, user.is_active, user.created_at)
+    snapshot = (
+        user.email,
+        user.password_hash,
+        user.is_active,
+        user.created_at,
+        user.role,
+        user.approval_status,
+    )
     response = client.post("/auth/login", json={"email": email, "password": password})
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
     assert response.json() == {"detail": "Invalid credentials"}
     assert response.headers["www-authenticate"] == "Bearer"
+    assert calls == [
+        service._DUMMY_PASSWORD_HASH if failure == "unknown" else user.password_hash
+    ]
     db_session.refresh(user)
-    assert (user.email, user.password_hash, user.is_active, user.created_at) == snapshot
+    assert (
+        user.email,
+        user.password_hash,
+        user.is_active,
+        user.created_at,
+        user.role,
+        user.approval_status,
+    ) == snapshot
     assert db_session.scalar(select(func.count()).select_from(UserModel)) == 1
     for sensitive in (password, user.password_hash):
         assert sensitive not in response.text
@@ -147,6 +193,25 @@ def test_unknown_user_still_verifies_argon2(client, monkeypatch):
     assert calls[0].startswith("$argon2id$")
 
 
+def test_new_registration_cannot_log_in_before_approval(
+    client, db_session, monkeypatch
+):
+    def unexpected_token(*args):
+        pytest.fail("Pending registrations must never receive a JWT.")
+
+    monkeypatch.setattr(service, "create_access_token", unexpected_token)
+    registered = client.post(
+        "/auth/register", json={"email": EMAIL, "password": PASSWORD}
+    )
+    assert registered.status_code == status.HTTP_201_CREATED
+    user = db_session.get(UserModel, registered.json()["id"])
+    assert user.approval_status is ApprovalStatus.PENDING
+    response = client.post("/auth/login", json={"email": EMAIL, "password": PASSWORD})
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Invalid credentials"}
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
 @pytest.mark.parametrize(
     ("registered", "login_email"),
     [
@@ -157,11 +222,16 @@ def test_unknown_user_still_verifies_argon2(client, monkeypatch):
         ("person@xn--bcher-kva.de", "person@B\u00dcCHER.DE"),
     ],
 )
-def test_login_reuses_registration_normalisation(client, registered, login_email):
+def test_login_reuses_registration_normalisation(
+    client, registered, login_email, db_session
+):
     registered_response = client.post(
         "/auth/register", json={"email": registered, "password": PASSWORD}
     )
     assert registered_response.status_code == status.HTTP_201_CREATED
+    registered_user = db_session.get(UserModel, registered_response.json()["id"])
+    registered_user.approval_status = ApprovalStatus.APPROVED
+    db_session.commit()
     response = client.post(
         "/auth/login", json={"email": login_email, "password": PASSWORD}
     )

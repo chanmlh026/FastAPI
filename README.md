@@ -124,6 +124,23 @@ no rows and refuses to create the baseline if any application tables already
 exist. Customer IDs remain caller supplied. Historical column lengths (50 and
 254), defaults, nullability and keys match the original SQL scripts and models.
 
+`upgrade head` then applies `0002_user_roles_approval`, adding non-nullable
+string `role` and `approval_status` columns with CHECK constraints. Roles are
+`employee`/`admin`; statuses are `pending`/`approved`/`rejected`. The migration
+assigns existing users `employee`/`approved`, preserving IDs, emails, password
+hashes, activation flags and timestamps. It adds the approval column with an
+`approved` default for historical rows, then changes that default to `pending`
+within the same PostgreSQL transaction. The table lock prevents concurrent
+inserts from observing the temporary approval default. No table reconstruction
+or updates of existing account fields are needed. The final defaults are
+`employee` and `pending`. Downgrade is disabled to preserve account state.
+Existing baseline databases should apply this revision before starting the
+updated application; run `upgrade head` with the verified target arguments.
+Use a maintenance window for the migration and application deployment: the
+table lock temporarily blocks concurrent access, and older application workers
+do not enforce the new approval requirement. Stop those workers until the
+updated application and schema are both ready.
+
 ### Existing databases: verify before stamping
 
 Take a backup, confirm the intended database/server, and arrange a maintenance
@@ -140,6 +157,7 @@ database using the exact baseline revision:
 
 ```bash
 uv run alembic -x database=customer_api -x host=localhost -x port=5432 stamp 0001_existing_schema
+uv run alembic -x database=customer_api -x host=localhost -x port=5432 upgrade head
 uv run alembic -x database=customer_api -x host=localhost -x port=5432 current
 uv run alembic -x database=customer_api -x host=localhost -x port=5432 check
 ```
@@ -193,9 +211,19 @@ PostgreSQL migration checks use `.env.test`, the existing test URL safety guard,
 and live identity checks. They create temporary schemas and test version stamping
 inside transactions that are always rolled back; they never drop existing tables
 or commit migrations. Two onboarding tests skip if the test database already
-has an Alembic version table; point `.env.test` at a separate unversioned,
-matching test database to exercise those checks. Never remove a version table
+has an Alembic version table; use `MIGRATION_TEST_DATABASE_URL` to select a
+separate unversioned, matching baseline database for those checks. Never remove a version table
 to make a test run. The complete suite includes the migration checks.
+
+API tests now require a database upgraded through `0002_user_roles_approval`.
+For all integration coverage without onboarding skips, use two independently
+verified disposable databases: set `TEST_DATABASE_URL` to the upgraded database
+and `MIGRATION_TEST_DATABASE_URL` to a separate unversioned historical baseline
+database. The latter is an optional test-only override for migration checks;
+without it they use `TEST_DATABASE_URL`. Their stamping/upgrade changes roll
+back. Historical SQL scripts remain baseline references and must not be changed
+or used as current application setup. Never run destructive fixtures against
+development/production or assume an existing database is disposable from its name.
 
 ## Running the API
 
@@ -214,7 +242,7 @@ available at:
 | Method | Path | Description |
 | --- | --- | --- |
 | `POST` | `/auth/register` | Register a user account |
-| `POST` | `/auth/login` | Authenticate an active user and issue an access token |
+| `POST` | `/auth/login` | Authenticate an active, approved user and issue an access token |
 | `GET` | `/customers` | List or search customers |
 | `GET` | `/customers/{customer_id}` | Get one customer |
 | `POST` | `/customers` | Create a customer |
@@ -309,7 +337,19 @@ email uniqueness violation becomes a duplicate error; other database failures
 are rolled back and propagate as server errors. SQLAlchemy exception output
 hides bound parameters. Only ID and email are returned; passwords and hashes
 are never included in the response. Users default to active and receive a
-server-generated timezone-aware creation timestamp.
+server-generated timezone-aware creation timestamp. New public registrations
+always become pending employees, with matching service, ORM and PostgreSQL
+defaults. The public request schema still contains only email and password;
+extra `role`/`approval_status` properties are ignored and cannot grant privilege
+or approval. Responses remain limited to ID and email. Pending registrations
+cannot log in until approved.
+
+Roles describe employees and administrators; approval is separately recorded as
+pending, approved or rejected. Migrated existing accounts become approved
+employees, including inactive accounts, which still cannot log in. This task
+does not provide an approval endpoint, an administrator creation/bootstrap
+command, or administrator management. There is deliberately no public way to
+approve accounts or assign administrators yet.
 
 ## User login
 
@@ -340,12 +380,13 @@ the existing maximum password length still applies. Invalid request shapes,
 emails or overlong passwords return `422` with submitted values omitted, including
 for malformed JSON. Registration's validation and response contract are unchanged.
 
-Unknown emails, incorrect passwords and inactive users all return
+Only active, approved accounts with valid passwords may log in. Unknown emails,
+incorrect passwords, pending/rejected accounts and inactive users all return
 `401 Unauthorized` with `{"detail": "Invalid credentials"}` and
 `WWW-Authenticate: Bearer`. No account fields or password hashes are returned.
 Login performs no database writes, including hash upgrades. Unknown users undergo
 one dummy Argon2id verification using a random hash generated once per worker;
-existing users are verified before checking active status. This reduces the main
+existing users are verified before checking active and approval status. This reduces the main
 timing difference, but does not guarantee constant-time authentication.
 
 Tokens are signed with HS256 using `PyJWT`, and contain only `sub` (string user
@@ -356,9 +397,13 @@ not encrypted; their claims are readable. Any token consumer must explicitly
 verify the HS256 signature, required claims, and expiration.
 
 Customer endpoints are **not JWT-protected** yet; no endpoint currently consumes
-the token. Employee approval, RBAC, refresh tokens, logout, revocation and email
-verification are not implemented. Inactivating a user blocks future logins but
-does not revoke issued tokens. Unicode email and direct-write normalisation
+the token. Approval management endpoints, administrator bootstrap/management,
+JWT verification dependencies, endpoint permissions, audit logging, login rate
+limiting, notifications, refresh tokens, logout, revocation and email verification
+are deferred. JWT claims remain only `sub`, `iat` and `exp`, with no role or approval
+claims. Future protected requests will consult the current database account state.
+Inactivating or rejecting a user blocks future logins but does not revoke issued
+tokens. Unicode email and direct-write normalisation
 limitations described above still apply. Serve over HTTPS and configure
 infrastructure to avoid logging request bodies, authorization headers, responses
 containing tokens, or secrets. Public deployment still needs abuse controls,

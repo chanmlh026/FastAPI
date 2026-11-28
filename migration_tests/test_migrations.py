@@ -25,6 +25,7 @@ TARGET_ARGUMENTS = {
     "port": "5432",
 }
 baseline = import_module("migrations.versions.0001_existing_schema")
+roles_revision = import_module("migrations.versions.0002_user_roles_approval")
 
 
 def migration_config() -> Config:
@@ -34,7 +35,10 @@ def migration_config() -> Config:
 def test_revision_graph_and_template():
     config = migration_config()
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == [BASELINE_REVISION]
+    assert scripts.get_heads() == [roles_revision.revision]
+    assert (
+        scripts.get_revision(roles_revision.revision).down_revision == BASELINE_REVISION
+    )
     assert scripts.get_revision(BASELINE_REVISION).down_revision is None
     source = Template(
         (ROOT / "migrations/script.py.mako").read_text(encoding="utf-8")

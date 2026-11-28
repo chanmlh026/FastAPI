@@ -14,10 +14,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.auth.models import UserModel  # noqa: F401
-from app.customers.models import CustomerModel  # noqa: F401
 from app.core.config import get_environment
-from app.db.database import Base
 from migrations.safety import (
     BASELINE_REVISION,
     POSTGRESQL_DEFAULT_PORT,
@@ -31,7 +28,9 @@ from tests.database_safety import validate_database_urls
 @pytest.fixture
 def connection():
     load_dotenv(".env.test")
-    test_url = os.environ.get("TEST_DATABASE_URL")
+    test_url = os.environ.get("MIGRATION_TEST_DATABASE_URL") or os.environ.get(
+        "TEST_DATABASE_URL"
+    )
     if not test_url:
         pytest.skip("Dedicated TEST_DATABASE_URL is not configured.")
     validate_database_urls(test_url, get_environment().database_url)
@@ -65,14 +64,14 @@ def test_fresh_baseline_matches_models_and_preserves_rows(connection, fresh_sche
     context = MigrationContext.configure(connection)
     with Operations.context(context):
         baseline.upgrade()
-    verify_baseline(connection, Base.metadata, schema=fresh_schema)
+    verify_baseline(connection, baseline.baseline_metadata(), schema=fresh_schema)
     connection.execute(text("INSERT INTO customers VALUES (101, 'Preserved customer')"))
     connection.execute(
         text(
             "INSERT INTO users (email, password_hash) VALUES ('keep@example.com', 'test-hash')"
         )
     )
-    verify_baseline(connection, Base.metadata, schema=fresh_schema)
+    verify_baseline(connection, baseline.baseline_metadata(), schema=fresh_schema)
     assert connection.scalar(text("SELECT count(*) FROM customers")) == 1
     assert connection.scalar(text("SELECT is_active FROM users")) is True
     assert inspect(connection).get_columns("users")[0]["default"].startswith("nextval(")
@@ -94,12 +93,12 @@ def test_schema_drift_blocks_onboarding(connection, fresh_schema, alteration):
         baseline.upgrade()
     connection.exec_driver_sql(alteration)
     with pytest.raises(CommandError, match="Baseline verification failed"):
-        verify_baseline(connection, Base.metadata, schema=fresh_schema)
+        verify_baseline(connection, baseline.baseline_metadata(), schema=fresh_schema)
 
 
 def test_empty_schema_cannot_be_stamped(connection, fresh_schema):
     with pytest.raises(CommandError, match="missing tables"):
-        verify_baseline(connection, Base.metadata, schema=fresh_schema)
+        verify_baseline(connection, baseline.baseline_metadata(), schema=fresh_schema)
 
 
 def config_for_connection(connection, monkeypatch):
@@ -125,9 +124,13 @@ def test_existing_database_stamp_is_transactional_and_keeps_data(
     if "alembic_version" in inspect(connection).get_table_names():
         pytest.skip("Onboarding check requires an unversioned dedicated test DB.")
     config = config_for_connection(connection, monkeypatch)
+    original_rows = {
+        "customers": "SELECT customer_id, name FROM customers ORDER BY customer_id",
+        "users": "SELECT id, email, password_hash, is_active, created_at FROM users ORDER BY id",
+    }
     before = {
-        table: connection.execute(text(f"SELECT * FROM {table} ORDER BY 1")).all()
-        for table in ("customers", "users")
+        table: connection.execute(text(query)).all()
+        for table, query in original_rows.items()
     }
     command.stamp(config, BASELINE_REVISION)
     assert (
@@ -137,9 +140,15 @@ def test_existing_database_stamp_is_transactional_and_keeps_data(
     command.upgrade(config, "head")
     command.check(config)
     for table, rows in before.items():
-        assert (
-            connection.execute(text(f"SELECT * FROM {table} ORDER BY 1")).all() == rows
+        assert connection.execute(text(original_rows[table])).all() == rows
+    assert (
+        connection.scalar(
+            text(
+                "SELECT count(*) FROM users WHERE role <> 'employee' OR approval_status <> 'approved'"
+            )
         )
+        == 0
+    )
     connection.rollback()
     assert "alembic_version" not in inspect(connection).get_table_names()
 
