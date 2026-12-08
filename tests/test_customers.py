@@ -1,9 +1,14 @@
 import json
+from unittest.mock import Mock
 
 import pytest
 from app.customers.pagination import token_cipher
 from app.core.config import get_environment
 from fastapi import status
+from fastapi.testclient import TestClient
+from psycopg.errors import NotNullViolation, UniqueViolation
+from sqlalchemy import event
+from sqlalchemy.exc import IntegrityError
 
 from app.customers.constants import (
     CURSOR_VERSION,
@@ -13,6 +18,10 @@ from app.customers.constants import (
     MAX_PAGE_SIZE,
 )
 from app.customers.models import CustomerModel
+from app.customers.router import create_customer
+from app.customers.schemas import CustomerCreate
+from app.db.database import get_db
+from app.main import app
 
 # -------------------------
 # Test data
@@ -308,6 +317,93 @@ def test_post_existing_customer(client):
     assert response.status_code == status.HTTP_409_CONFLICT
 
     assert response.json() == {"detail": "Customer ID already exists"}
+
+
+@pytest.fixture
+def shared_customer_db(client, db_session, monkeypatch):
+    # Keep the real authentication pipeline and inspect the same session after failure.
+    def same_session():
+        yield db_session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, same_session)
+    return db_session
+
+
+def test_duplicate_customer_rolls_back_and_allows_retry(client, shared_customer_db):
+    customer_id, original_name = EXISTING_CUSTOMERS[0]
+    response = client.post(
+        "/customers", json={"customer_id": customer_id, "name": "Duplicate"}
+    )
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.json() == {"detail": "Customer ID already exists"}
+    assert shared_customer_db.is_active
+    assert shared_customer_db.get(CustomerModel, customer_id).name == original_name
+    response = client.post(
+        "/customers", json={"customer_id": NON_EXISTING_CUSTOMER_ID, "name": "Retry"}
+    )
+    assert response.status_code == status.HTTP_201_CREATED
+    assert (
+        shared_customer_db.get(CustomerModel, NON_EXISTING_CUSTOMER_ID).name == "Retry"
+    )
+
+
+@pytest.mark.parametrize("raise_server_exceptions", [True, False])
+def test_unrelated_integrity_failure_rolls_back_without_duplicate_response(
+    client, shared_customer_db, monkeypatch, raise_server_exceptions
+):
+    # Inject invalid ORM state to trigger the real PostgreSQL NOT NULL constraint,
+    # without changing schemas or weakening request validation in production.
+    def invalid_customer(session, flush_context, instances):
+        for instance in session.new:
+            if isinstance(instance, CustomerModel):
+                instance.name = None
+
+    rollback = Mock(wraps=shared_customer_db.rollback)
+    monkeypatch.setattr(shared_customer_db, "rollback", rollback)
+    event.listen(shared_customer_db, "before_flush", invalid_customer)
+    try:
+        with TestClient(
+            app,
+            headers=dict(client.headers),
+            raise_server_exceptions=raise_server_exceptions,
+        ) as error_client:
+            payload = {"customer_id": NON_EXISTING_CUSTOMER_ID, "name": "Private input"}
+            if raise_server_exceptions:
+                with pytest.raises(IntegrityError) as error:
+                    error_client.post("/customers", json=payload)
+                assert isinstance(error.value.orig, NotNullViolation)
+                assert error.value.orig.diag.column_name == "name"
+            else:
+                response = error_client.post("/customers", json=payload)
+                assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+                assert response.text == "Internal Server Error"
+    finally:
+        event.remove(shared_customer_db, "before_flush", invalid_customer)
+    rollback.assert_called_once()
+    assert shared_customer_db.is_active
+    assert shared_customer_db.get(CustomerModel, NON_EXISTING_CUSTOMER_ID) is None
+    response = client.post(
+        "/customers", json={"customer_id": NON_EXISTING_CUSTOMER_ID, "name": "Retry"}
+    )
+    assert response.status_code == status.HTTP_201_CREATED
+    assert (
+        shared_customer_db.get(CustomerModel, NON_EXISTING_CUSTOMER_ID).name == "Retry"
+    )
+
+
+def test_unique_violation_for_another_constraint_is_not_duplicate_id():
+    original = Mock(spec=UniqueViolation)
+    original.diag.constraint_name = "another_unique_constraint"
+    error = IntegrityError("private statement", {}, original)
+    db = Mock()
+    db.commit.side_effect = error
+    with pytest.raises(IntegrityError) as caught:
+        create_customer(
+            CustomerCreate(customer_id=NON_EXISTING_CUSTOMER_ID, name="Test"), db
+        )
+    assert caught.value is error
+    db.rollback.assert_called_once()
+    db.refresh.assert_not_called()
 
 
 @pytest.mark.parametrize("customer_id", INVALID_CUSTOMER_IDS)

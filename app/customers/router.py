@@ -2,6 +2,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BeforeValidator
+from psycopg.errors import UniqueViolation
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -30,6 +31,7 @@ router = APIRouter(
 )
 
 DatabaseSession = Annotated[Session, Depends(get_db)]
+_CUSTOMER_PRIMARY_KEY_CONSTRAINT = "customers_pkey"
 
 
 def validate_page_size(value: str | int) -> int:
@@ -108,7 +110,7 @@ def get_customer(customer_id: CustomerID, db: DatabaseSession):
 @router.post("", response_model=CustomerResponse, status_code=status.HTTP_201_CREATED)
 def create_customer(customer: CustomerCreate, db: DatabaseSession):
     """
-    Create a new customer.
+    Create a customer. Duplicate IDs return 409; other integrity failures remain server errors.
     """
     database_customer = CustomerModel(**customer.model_dump())
 
@@ -116,10 +118,16 @@ def create_customer(customer: CustomerCreate, db: DatabaseSession):
 
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-
-        raise HTTPException(status.HTTP_409_CONFLICT, "Customer ID already exists")
+        if (
+            isinstance(exc.orig, UniqueViolation)
+            and exc.orig.diag.constraint_name == _CUSTOMER_PRIMARY_KEY_CONSTRAINT
+        ):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "Customer ID already exists"
+            ) from None
+        raise
 
     db.refresh(database_customer)
 
