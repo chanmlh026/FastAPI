@@ -248,6 +248,9 @@ available at:
 | `POST` | `/customers` | Create a customer |
 | `PATCH` | `/customers/{customer_id}` | Update a customer's name |
 | `DELETE` | `/customers/{customer_id}` | Delete a customer (administrator only) |
+| `GET` | `/admin/users` | List/filter accounts (administrator only) |
+| `POST` | `/admin/users/{user_id}/approve` | Approve an employee (administrator only) |
+| `POST` | `/admin/users/{user_id}/reject` | Reject an employee (administrator only) |
 
 All customer endpoints require `Authorization: Bearer <signed-jwt>` from an
 active, approved database account. Registration and login remain public.
@@ -359,7 +362,8 @@ Roles describe employees and administrators; approval is separately recorded as
 pending, approved or rejected. Migrated existing accounts become approved
 employees, including inactive accounts, which still cannot log in. A local
 one-time bootstrap CLI can create the first administrator (see below).
-There is no public way to approve accounts or assign administrators.
+Public registration cannot approve accounts or assign administrators. Active,
+approved administrators can review employees using the management endpoints below.
 
 ## First administrator bootstrap
 
@@ -458,8 +462,9 @@ not encrypted; their claims are readable. Any token consumer must explicitly
 verify the HS256 signature, required claims, and expiration.
 
 All customer endpoints now require JWT authentication; deletion additionally
-requires the current database role to be administrator. Approval management
-endpoints, administrator management/recovery, audit logging, login rate
+requires the current database role to be administrator. Employee approval
+management is implemented below. Role/activation management, administrator
+recovery, audit logging, login rate
 limiting, notifications, refresh tokens, logout, revocation and email verification
 are also deferred. Unicode email and direct-write normalisation
 limitations described above still apply. Serve over HTTPS and configure
@@ -517,9 +522,85 @@ customer success responses, validation, duplicate-ID handling, search and cursor
 pagination retain their existing behavior. OpenAPI advertises Bearer security
 for every customer operation; Swagger UI's Authorize control accepts the token.
 
-There are no public administrator bootstrap, approval, role-management or account
-activation endpoints. Management and audit features remain future work;
-public registration cannot grant approval or administrator privileges.
+Administrator bootstrap remains local-only. Role/activation management and audit
+features remain future work; public registration cannot grant approval or
+administrator privileges.
+
+## Administrator employee approval management
+
+All `/admin/users` routes use the existing `require_admin()` dependency. Callers
+must have a valid Bearer JWT and be active, approved database administrators.
+Missing/invalid/expired tokens and ineligible accounts receive the existing
+generic `401` plus `WWW-Authenticate: Bearer`; approved employees receive generic
+`403 Permission denied`. Invalid JWT configuration still returns generic `503`.
+Authorisation precedes user-listing and target-account operations.
+
+List accounts, optionally filtered by `pending`, `approved` or `rejected`:
+
+```http
+GET /admin/users?approval_status=pending&page_size=50
+Authorization: Bearer <signed-jwt>
+```
+
+Without `approval_status`, all roles/statuses are included, including inactive
+accounts. Responses have `users` and `next_after_id` fields. Each user contains
+only `id`, `email`, `role`, `approval_status`, `is_active` and timezone-aware
+`created_at`. Password hashes, JWTs and secrets are never returned. The listing
+query selects only these management fields.
+
+Users are ordered by ascending ID. Page size defaults to 50 (also for zero),
+is capped at 1,000, and must be a nonnegative integer. If `next_after_id` is not
+null, pass it as `after_id` for the next page, keeping the filter unchanged:
+
+```http
+GET /admin/users?approval_status=pending&page_size=50&after_id=42
+Authorization: Bearer <signed-jwt>
+```
+
+`after_id` is a plain numeric listing position, independent of customer cursor
+tokens; it grants no access. It and target user IDs must be between 1 and
+2,147,483,647. Invalid filters, IDs and pagination parameters return `422`.
+`next_after_id: null` marks the end. Pagination is not a fixed snapshot:
+concurrent registrations or approval changes can affect subsequent pages.
+
+Make a reversible employee decision (no request body is required):
+
+```http
+POST /admin/users/42/approve
+Authorization: Bearer <signed-jwt>
+```
+
+```http
+POST /admin/users/42/reject
+Authorization: Bearer <signed-jwt>
+```
+
+Both return `200` and the same six-field user schema. Pending/rejected employees
+can be approved; pending/approved employees can be rejected. Repeating the
+current decision succeeds without an UPDATE or commit. Missing users return
+`404 User not found`; administrator targets (including the caller) return
+`409 Only employee approval can be changed` for either action. Role, email,
+password hash, activation and registration time are preserved. Extra client body
+fields cannot change them. Approving an inactive employee leaves them inactive.
+
+Each decision uses `SELECT ... FOR UPDATE` to lock and refresh the target before
+checking role and status. Changed decisions commit before returning; failures
+roll back. Unchanged decisions release the lock by rollback without a write.
+PostgreSQL's default READ COMMITTED isolation serialises competing decisions on
+that employee; the final status follows their committed serial order. Stricter
+isolation or other database failures may reject a transaction; no automatic
+retry is added. Raw database errors are not returned to clients.
+
+After approval, active employees can log in. Rejection blocks login and the next
+protected request using an existing JWT. Reapproval restores eligibility for an
+active employee with a still-valid token; it does not restore an expired token
+or activate an account. No revocation table is introduced.
+
+Task 3 will address role/activation management and last-eligible-administrator
+safeguards. Administrator approval/rejection, account deletion, password reset,
+email verification, audit logging, refresh tokens and permanent token revocation
+are outside this task. Existing bootstrap, registration, login, JWT verification
+and customer contracts are preserved.
 
 ## Search and pagination
 
@@ -587,6 +668,9 @@ failures, validation secrecy, Unicode normalisation and invalid configuration.
 cover Bearer/JWT failures, current account eligibility and role changes, generic
 errors, secret leakage and read-only authentication. It adds no public route.
 Customer regression tests use a shared authenticated administrator client.
+`tests/test_admin_users.py` covers admin listing, filtering and pagination,
+employee decisions, the real authentication/authorisation pipeline, restoration
+of eligibility, rollback/idempotency, and genuine PostgreSQL row-lock contention.
 `tests/test_bootstrap_admin.py` covers CLI input/secrecy, administrator eligibility,
 login and deletion, real PostgreSQL lock contention, registration email races,
 transaction rollback, and record cleanup using only the dedicated test database.
@@ -600,6 +684,11 @@ or mutations, one authentication lookup on DELETE, and OpenAPI security.
 ```text
 .
 |-- app/
+|   |-- admin/
+|   |   |-- constants.py       # Administrator listing limits
+|   |   |-- router.py          # Administrator-only listing and employee decisions
+|   |   |-- schemas.py         # Explicit management responses and validated IDs
+|   |   `-- service.py         # Listing queries and locked approval transactions
 |   |-- auth/
 |   |   |-- bootstrap.py        # One-time administrator creation transaction
 |   |   |-- bootstrap_admin.py  # Interactive bootstrap CLI
@@ -629,6 +718,7 @@ or mutations, one authentication lookup on DELETE, and OpenAPI security.
 |-- tests/
 |   |-- conftest.py            # Test database configuration
 |   |-- test_registration.py   # Registration and password tests
+|   |-- test_admin_users.py    # Administrator listing and employee approval tests
 |   |-- test_bootstrap_admin.py # Bootstrap CLI and PostgreSQL concurrency tests
 |   |-- test_login.py          # Login and JWT tests
 |   |-- test_auth_dependencies.py # Current-user dependency tests
