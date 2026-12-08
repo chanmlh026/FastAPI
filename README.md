@@ -396,19 +396,53 @@ Responses use `Cache-Control: no-store` and `Pragma: no-cache`. JWTs are signed,
 not encrypted; their claims are readable. Any token consumer must explicitly
 verify the HS256 signature, required claims, and expiration.
 
-Customer endpoints are **not JWT-protected** yet; no endpoint currently consumes
-the token. Approval management endpoints, administrator bootstrap/management,
-JWT verification dependencies, endpoint permissions, audit logging, login rate
+Customer endpoints are **not JWT-protected** yet. Protection and administrator
+role enforcement remain deferred to Milestone 4 Task 2. Approval management
+endpoints, administrator bootstrap/management, audit logging, login rate
 limiting, notifications, refresh tokens, logout, revocation and email verification
-are deferred. JWT claims remain only `sub`, `iat` and `exp`, with no role or approval
-claims. Future protected requests will consult the current database account state.
-Inactivating or rejecting a user blocks future logins but does not revoke issued
-tokens. Unicode email and direct-write normalisation
+are also deferred. Unicode email and direct-write normalisation
 limitations described above still apply. Serve over HTTPS and configure
 infrastructure to avoid logging request bodies, authorization headers, responses
 containing tokens, or secrets. Public deployment still needs abuse controls,
 rate limiting and a measured Argon2 concurrency budget (each concurrent
 verification uses about 64 MiB).
+
+## Reusable Bearer authentication
+
+`app.auth.dependencies.get_current_user` is implemented for future protected
+routes using `Annotated[UserModel, Depends(get_current_user)]`. No production
+endpoint consumes it yet, and registration and login retain their existing
+contracts. Clients of routes that adopt it will send:
+
+```http
+Authorization: Bearer <signed-jwt>
+```
+
+FastAPI's `HTTPBearer` extracts credentials. Verification allows only the
+configured HS256 algorithm and checks the signature, expiration, and required
+`sub`, `iat`, and `exp` claims. Subjects must be canonical positive decimal
+strings within the PostgreSQL user INTEGER range. Timestamps must be integer
+NumericDates, with nonnegative `iat`, `exp` after `iat`, and no future issue time.
+Expired, unsigned, differently signed, malformed or incomplete tokens fail.
+There is no clock-skew allowance. JWT creation remains unchanged and includes
+no role or approval claims.
+
+Each authenticated request performs one fresh PostgreSQL user lookup and returns
+the `UserModel` only if the account exists, is active and is approved. Employees
+and administrators are both eligible; authentication does not enforce roles.
+Role and approval status come from the database, with no user cache or revocation
+table. Committed role changes, deactivation, deletion, or changes to pending or
+rejected status affect the next authenticated request even with the same token.
+Authentication performs reads only. An otherwise valid token can work again if
+eligibility is restored before expiry; account changes do not revoke the token.
+
+Missing or malformed Bearer headers, invalid JWTs and ineligible accounts all
+return `401` with `{"detail": "Could not validate credentials"}` and
+`WWW-Authenticate: Bearer`. These responses reveal no account state. Existing
+JWT configuration validation is reused; configuration failures return generic
+`503` with `{"detail": "Authentication unavailable"}`. Unexpected database
+failures remain server errors, rather than invalid-credential responses. Login
+continues to use its separate `401 Invalid credentials` response.
 
 ## Search and pagination
 
@@ -471,6 +505,9 @@ Application imports also require `DATABASE_URL` in `.env` or the environment.
 Test fixtures generate their own pagination and JWT keys; no production secrets
 are needed. Login tests also cover token signatures, claims, expiration, generic
 failures, validation secrecy, Unicode normalisation and invalid configuration.
+`tests/test_auth_dependencies.py` uses a private test-only FastAPI application to
+cover Bearer/JWT failures, current account eligibility and role changes, generic
+errors, secret leakage and read-only authentication. It adds no public route.
 
 ## Project structure
 
@@ -479,12 +516,13 @@ failures, validation secrecy, Unicode normalisation and invalid configuration.
 |-- app/
 |   |-- auth/
 |   |   |-- constants.py       # Auth limits, index name and JWT algorithm
+|   |   |-- dependencies.py    # Bearer authentication and current database user
 |   |   |-- models.py          # SQLAlchemy user model
 |   |   |-- passwords.py       # Argon2id hashing and verification
 |   |   |-- router.py          # Registration and login HTTP endpoints
 |   |   |-- schemas.py         # Public request and response models
 |   |   |-- service.py         # Registration transaction and login workflow
-|   |   `-- tokens.py          # JWT creation
+|   |   `-- tokens.py          # JWT creation and verification
 |   |-- core/
 |   |   `-- config.py          # Environment configuration
 |   |-- customers/
@@ -504,6 +542,7 @@ failures, validation secrecy, Unicode normalisation and invalid configuration.
 |   |-- conftest.py            # Test database configuration
 |   |-- test_registration.py   # Registration and password tests
 |   |-- test_login.py          # Login and JWT tests
+|   |-- test_auth_dependencies.py # Current-user dependency tests
 |   `-- test_customers.py      # API tests
 |-- .env                       # Local application configuration
 |-- .env.test                  # Local test configuration
