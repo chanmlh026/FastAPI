@@ -1,7 +1,7 @@
 [project]
 name = "project-1"
 version = "0.1.0"
-description = "Add your description here"
+description = "Customer management API with JWT authentication and administrator account management"
 readme = "README.md"
 authors = [
     { name = "Martin", email = "chanmlh026@gmail.com" }
@@ -23,9 +23,6 @@ dependencies = [
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-
-[project.scripts]
-project-1 = "project_1:main"
 
 [build-system]
 requires = ["uv_build>=0.12.6,<0.13.0"]

@@ -4,6 +4,8 @@
 
 - Customer CRUD and search API built with Python 3.14+, FastAPI, Pydantic,
   synchronous SQLAlchemy 2, PostgreSQL via psycopg, and Fernet pagination tokens.
+  Authentication uses HS256 JWTs and Argon2id passwords. Users have employee/admin
+  roles and pending/approved/rejected approval statuses; Alembic manages schema history.
 - Use `uv sync` for dependencies, `uv run uvicorn app.main:app --reload` for local
   development, and `uv run pytest` for tests. Dependencies are declared in
   `pyproject.toml` and locked in `uv.lock`; pytest and Black are dev dependencies.
@@ -15,6 +17,10 @@
   in `constants.py`, and cursor handling in `pagination.py`.
   Add feature-specific packages such as `app/auth/` when needed, following the
   same separation of responsibilities and registering routers in `app/main.py`.
+- `app/auth/` provides registration, login, JWT verification, current-user/admin
+  dependencies and the local-only one-time administrator bootstrap CLI.
+  `app/admin/` provides account listing, employee approval/rejection and role/activation
+  management. Preserve explicit response schemas that exclude hashes and secrets.
 - `app/core/config.py` loads and caches environment settings. `app/db/database.py`
   owns the engine, declarative base, and request-scoped sessions through `get_db`.
 - Follow existing type annotations, snake_case names, and Black-compatible
@@ -57,9 +63,15 @@
   dependency changes and keep `pyproject.toml` and `uv.lock` consistent.
 - Use SQLAlchemy expressions and the injected session; never interpolate user
   input into SQL. Preserve escaped literal search wildcards.
-- `sql/setup.sql` defines the customer table and sample data; no migration
-  framework is configured. Keep ORM and SQL definitions consistent when schema
-  changes are requested, and document how existing databases should be updated.
+- Alembic revisions in `migrations/versions/` are authoritative schema history.
+  `sql/setup.sql` and `sql/create_users.sql` are historical baseline references,
+  not current setup instructions. Follow README migration/onboarding procedures,
+  review generated revisions and document upgrades; never edit applied revisions.
+  Preserve explicit database/host/port target checks, schema verification before
+  baseline stamping, transaction boundaries and disabled destructive downgrades.
+  Do not bypass migration safety guards or use offline SQL to avoid target checks.
+- Classify expected integrity errors by PostgreSQL exception type and constraint
+  identity; roll back and propagate unrelated failures without exposing details.
 - Never run seed, reset, or destructive SQL against existing user data without
   explicit authorization.
 
@@ -67,13 +79,25 @@
 
 - Never hardcode, commit, or expose credentials, connection strings containing
   passwords, or pagination keys. Keep `.env` and `.env.test` local and ignored.
-- Runtime settings are `DATABASE_URL` and `PAGINATION_TOKEN_KEY`; tests use
-  `TEST_DATABASE_URL`. Keep the pagination key stable across restarts and workers;
-  rotating it invalidates issued tokens.
-- Preserve input validation, rejection of invalid or mismatched tokens with 400,
+- Runtime settings include `DATABASE_URL`, `PAGINATION_TOKEN_KEY`, `JWT_SECRET_KEY`
+  and `ACCESS_TOKEN_EXPIRE_MINUTES`; reuse existing lazy configuration validation.
+  Keep pagination and JWT keys distinct, secret and stable across workers/restarts;
+  rotation invalidates the corresponding issued tokens. Tests use `TEST_DATABASE_URL`
+  and optionally `MIGRATION_TEST_DATABASE_URL` for a separate historical baseline.
+- Preserve input validation, rejection of invalid or mismatched pagination tokens with 400,
   and list-endpoint failure with 503 for missing or invalid key configuration.
 - Add or change authentication and authorization only when explicitly in scope
   for the task; follow that task's requirements and existing project conventions.
+- Customer routes require active, approved accounts; deletion and administrator
+  routes require administrators. Preserve generic 401/Bearer-challenge versus 403
+  semantics and fresh database eligibility/role checks rather than JWT role claims.
+- Preserve bootstrap's strict refusal when any administrator exists. Management
+  must never remove the last active, approved administrator. All six admin mutation
+  routes coordinate through the same transaction advisory lock, reauthorise actors
+  in a fresh READ COMMITTED transaction, then lock/refresh targets. Keep lock order,
+  rollback/commit boundaries, idempotency and approval/role/activation independence.
+  Bootstrap has a separate lock; direct writes that bypass coordination are outside
+  the API guarantee. Never run bootstrap against existing data without authorisation.
 
 ## Testing
 
@@ -81,11 +105,20 @@
   `uv run pytest` after confirming database isolation. Cover affected success,
   validation, error, persistence, search, and pagination behaviour as applicable.
 - Tests override `get_db` using `TEST_DATABASE_URL` loaded from `.env.test`.
-  Use a dedicated PostgreSQL test database with the `customers` table already
-  created, separate from development and production. Fixtures delete and reseed
+  Use an independently verified disposable PostgreSQL test database with current
+  `customers` and `users` schemas, separate from development and production.
+  Preserve URL, live database identity and required-schema checks before fixtures.
+  A test-like name alone does not establish disposability. Fixtures delete and reseed
   records and commit changes; they do not provide transaction rollback isolation.
 - App imports also load `DATABASE_URL`; configure it before running tests. Test
-  fixtures generate pagination keys. Never use production secrets for testing.
+  fixtures generate pagination/JWT keys. Never use production secrets for testing.
+- Full regression coverage includes migration checks. For all coverage without
+  onboarding skips, use a second verified disposable, unversioned historical
+  baseline via `MIGRATION_TEST_DATABASE_URL`; do not remove real version tables
+  to satisfy tests. Migration integration checks must retain rollback-only safeguards.
+  Verify concurrency with real PostgreSQL transactions, and clean test records,
+  locks and sessions afterward. Override database injection, not authentication,
+  when testing the security pipeline.
 - If isolation or prerequisites cannot be confirmed, do not run destructive tests;
   report the blocker. Documentation-only changes do not require runtime tests.
 
