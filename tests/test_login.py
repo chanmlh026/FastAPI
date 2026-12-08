@@ -387,7 +387,7 @@ def test_expired_token_is_rejected(client, user, monkeypatch):
         decode_token(response.json()["access_token"])
 
 
-def test_jwt_misconfiguration_does_not_break_other_routes(client, monkeypatch):
+def test_jwt_misconfiguration_does_not_break_public_routes(client, monkeypatch):
     monkeypatch.setattr(get_environment(), "jwt_secret_key", None)
     assert (
         client.post(
@@ -395,4 +395,8 @@ def test_jwt_misconfiguration_does_not_break_other_routes(client, monkeypatch):
         ).status_code
         == status.HTTP_201_CREATED
     )
-    assert client.get("/customers").status_code == status.HTTP_200_OK
+    assert client.get("/openapi.json").status_code == status.HTTP_200_OK
+    response = client.get("/customers")
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert response.json() == {"detail": "Could not validate credentials"}
+    assert response.headers["www-authenticate"] == "Bearer"
