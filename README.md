@@ -357,10 +357,60 @@ cannot log in until approved.
 
 Roles describe employees and administrators; approval is separately recorded as
 pending, approved or rejected. Migrated existing accounts become approved
-employees, including inactive accounts, which still cannot log in. This task
-does not provide an approval endpoint, an administrator creation/bootstrap
-command, or administrator management. There is deliberately no public way to
-approve accounts or assign administrators yet.
+employees, including inactive accounts, which still cannot log in. A local
+one-time bootstrap CLI can create the first administrator (see below).
+There is no public way to approve accounts or assign administrators.
+
+## First administrator bootstrap
+
+An authorised deployment operator can create a new active, approved administrator
+directly, without public registration, using:
+
+```bash
+uv run python -m app.auth.bootstrap_admin
+```
+
+Run this only in a trusted deployment environment with the intended PostgreSQL
+`DATABASE_URL` configured through the existing settings mechanism and the current
+schema already installed. Confirm the target database independently before
+running it. Possession of deployment/database access authorises this operation;
+the CLI does not authenticate an existing API user or apply migrations.
+
+Enter the email at the prompt and enter the password twice using hidden
+`getpass` prompts. No credential arguments or password environment variables
+are supported. The command refuses insecure echo fallback when a suitable
+terminal is unavailable. It reuses registration email normalisation and password
+length validation, preserves Unicode and password whitespace, and uses the same
+Argon2id hashing profile. Invalid input, mismatches, EOF and interruption exit
+unsuccessfully without creating an account. Ordinary errors print safe messages
+without raw validation/database exceptions, credentials or tracebacks. Success
+prints only `Administrator created successfully.` and exits with status 0;
+failures exit with status 1. Passwords are never stored in plaintext.
+
+Bootstrap refuses if **any** administrator already exists, including inactive,
+pending or rejected administrators. It also refuses any already-registered email.
+Existing employees are never promoted; no existing account is modified. The
+resulting new account can log in immediately and use administrator customer
+permissions. No JWT is issued by the CLI.
+
+The service owns a fresh SQLAlchemy session transaction and uses a PostgreSQL
+transaction-scoped advisory lock with stable two-integer keys derived from
+`CAPI` and `ADMN`. It acquires the lock before administrator/email checks, hashes
+and inserts the account, and commits atomically. Failures roll back and release
+the lock. Explicit READ COMMITTED isolation ensures a waiting attempt's checks
+see the preceding attempt's commit. The unique email index also handles races
+with public registration, which does not acquire this lock.
+
+[PostgreSQL advisory locks](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS)
+coordinate cooperating callers in the same database, not arbitrary SQL or other
+tools. All bootstrap processes must retain the same key and database/schema
+configuration. Direct administrator inserts or role changes that ignore the lock
+are outside its protection. The command may wait for another bootstrap transaction
+to finish. The one-time condition is the presence of an administrator, not a
+permanent historical marker: removing/demoting every administrator outside this
+tool would make the condition true again. Such direct writes require separate
+operational controls. Administrator recovery and password resets require a
+separate controlled process; this command cannot recover or reactivate accounts.
 
 ## User login
 
@@ -409,7 +459,7 @@ verify the HS256 signature, required claims, and expiration.
 
 All customer endpoints now require JWT authentication; deletion additionally
 requires the current database role to be administrator. Approval management
-endpoints, administrator bootstrap/management, audit logging, login rate
+endpoints, administrator management/recovery, audit logging, login rate
 limiting, notifications, refresh tokens, logout, revocation and email verification
 are also deferred. Unicode email and direct-write normalisation
 limitations described above still apply. Serve over HTTPS and configure
@@ -467,8 +517,8 @@ customer success responses, validation, duplicate-ID handling, search and cursor
 pagination retain their existing behavior. OpenAPI advertises Bearer security
 for every customer operation; Swagger UI's Authorize control accepts the token.
 
-There are no administrator bootstrap, approval, role-management or account
-activation endpoints yet. Such management and audit features remain future work;
+There are no public administrator bootstrap, approval, role-management or account
+activation endpoints. Management and audit features remain future work;
 public registration cannot grant approval or administrator privileges.
 
 ## Search and pagination
@@ -537,6 +587,9 @@ failures, validation secrecy, Unicode normalisation and invalid configuration.
 cover Bearer/JWT failures, current account eligibility and role changes, generic
 errors, secret leakage and read-only authentication. It adds no public route.
 Customer regression tests use a shared authenticated administrator client.
+`tests/test_bootstrap_admin.py` covers CLI input/secrecy, administrator eligibility,
+login and deletion, real PostgreSQL lock contention, registration email races,
+transaction rollback, and record cleanup using only the dedicated test database.
 `tests/test_customer_security.py` exercises the full employee/administrator
 permission matrix with real JWTs and PostgreSQL account records, committed
 account/role changes, failure responses, absence of unauthorised customer access
@@ -548,6 +601,8 @@ or mutations, one authentication lookup on DELETE, and OpenAPI security.
 .
 |-- app/
 |   |-- auth/
+|   |   |-- bootstrap.py        # One-time administrator creation transaction
+|   |   |-- bootstrap_admin.py  # Interactive bootstrap CLI
 |   |   |-- constants.py       # Auth limits, index name and JWT algorithm
 |   |   |-- dependencies.py    # Bearer authentication, current user and admin check
 |   |   |-- models.py          # SQLAlchemy user model
@@ -574,6 +629,7 @@ or mutations, one authentication lookup on DELETE, and OpenAPI security.
 |-- tests/
 |   |-- conftest.py            # Test database configuration
 |   |-- test_registration.py   # Registration and password tests
+|   |-- test_bootstrap_admin.py # Bootstrap CLI and PostgreSQL concurrency tests
 |   |-- test_login.py          # Login and JWT tests
 |   |-- test_auth_dependencies.py # Current-user dependency tests
 |   |-- test_customer_security.py # Customer authentication and role permissions
