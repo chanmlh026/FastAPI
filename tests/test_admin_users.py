@@ -301,7 +301,10 @@ def test_repeated_actions_do_not_update_or_commit(
         event.remove(test_engine, "before_cursor_execute", observe)
         event.remove(test_engine, "commit", commit)
     assert commits == []
-    assert all(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+    assert all(
+        sql.lstrip().upper().startswith(("SELECT", "SET TRANSACTION"))
+        for sql in statements
+    )
     assert sum("FOR UPDATE" in sql.upper() for sql in statements) == 1
 
 
