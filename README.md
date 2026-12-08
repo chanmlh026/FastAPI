@@ -251,6 +251,10 @@ available at:
 | `GET` | `/admin/users` | List/filter accounts (administrator only) |
 | `POST` | `/admin/users/{user_id}/approve` | Approve an employee (administrator only) |
 | `POST` | `/admin/users/{user_id}/reject` | Reject an employee (administrator only) |
+| `POST` | `/admin/users/{user_id}/promote` | Promote an approved employee |
+| `POST` | `/admin/users/{user_id}/demote` | Demote an administrator |
+| `POST` | `/admin/users/{user_id}/activate` | Activate an account |
+| `POST` | `/admin/users/{user_id}/deactivate` | Deactivate an account |
 
 All customer endpoints require `Authorization: Bearer <signed-jwt>` from an
 active, approved database account. Registration and login remain public.
@@ -463,8 +467,8 @@ verify the HS256 signature, required claims, and expiration.
 
 All customer endpoints now require JWT authentication; deletion additionally
 requires the current database role to be administrator. Employee approval
-management is implemented below. Role/activation management, administrator
-recovery, audit logging, login rate
+and role/activation management are implemented below. Administrator recovery,
+audit logging, login rate
 limiting, notifications, refresh tokens, logout, revocation and email verification
 are also deferred. Unicode email and direct-write normalisation
 limitations described above still apply. Serve over HTTPS and configure
@@ -522,8 +526,8 @@ customer success responses, validation, duplicate-ID handling, search and cursor
 pagination retain their existing behavior. OpenAPI advertises Bearer security
 for every customer operation; Swagger UI's Authorize control accepts the token.
 
-Administrator bootstrap remains local-only. Role/activation management and audit
-features remain future work; public registration cannot grant approval or
+Administrator bootstrap remains local-only. Audit features remain future work;
+public registration cannot grant approval or
 administrator privileges.
 
 ## Administrator employee approval management
@@ -583,24 +587,100 @@ current decision succeeds without an UPDATE or commit. Missing users return
 password hash, activation and registration time are preserved. Extra client body
 fields cannot change them. Approving an inactive employee leaves them inactive.
 
-Each decision uses `SELECT ... FOR UPDATE` to lock and refresh the target before
+Each decision first coordinates with role/activation changes and reauthorises
+the actor as described below, then uses `SELECT ... FOR UPDATE` to lock the target before
 checking role and status. Changed decisions commit before returning; failures
 roll back. Unchanged decisions release the lock by rollback without a write.
-PostgreSQL's default READ COMMITTED isolation serialises competing decisions on
-that employee; the final status follows their committed serial order. Stricter
-isolation or other database failures may reject a transaction; no automatic
-retry is added. Raw database errors are not returned to clients.
+Explicit READ COMMITTED isolation serialises competing decisions; the final
+status follows their committed serial order. Database failures may reject a
+transaction; no automatic retry is added. Raw database errors are not returned
+to clients.
 
 After approval, active employees can log in. Rejection blocks login and the next
 protected request using an existing JWT. Reapproval restores eligibility for an
 active employee with a still-valid token; it does not restore an expired token
 or activate an account. No revocation table is introduced.
 
-Task 3 will address role/activation management and last-eligible-administrator
-safeguards. Administrator approval/rejection, account deletion, password reset,
+Administrator approval/rejection, account deletion, password reset,
 email verification, audit logging, refresh tokens and permanent token revocation
 are outside this task. Existing bootstrap, registration, login, JWT verification
 and customer contracts are preserved.
+
+## Administrator role and activation management
+
+All four endpoints require an authenticated, active, approved administrator and
+return the same six-field administrator user response with `200` on success.
+No request body is required; arbitrary fields do not update account attributes.
+
+| POST path | Decision |
+| --- | --- |
+| `/admin/users/{user_id}/promote` | Approved employee becomes administrator; inactive employees remain inactive |
+| `/admin/users/{user_id}/demote` | Administrator becomes employee; approval and activation are preserved |
+| `/admin/users/{user_id}/activate` | Set active without changing role or approval |
+| `/admin/users/{user_id}/deactivate` | Set inactive without changing role or approval |
+
+For example:
+
+```http
+POST /admin/users/42/promote
+Authorization: Bearer <signed-jwt>
+```
+
+Pending/rejected employees cannot be promoted: `409` with
+`{"detail": "Only approved employees can be promoted"}`. An already-administrator
+promotion, already-employee demotion, or unchanged activation decision succeeds
+without an UPDATE or commit. All security checks still run for repeated actions.
+Emails, password hashes, registration timestamps and approval status never change.
+Activation does not approve pending/rejected users.
+
+An eligible administrator is simultaneously an administrator, approved and active.
+Normal management operations cannot reduce their number from at least one to
+zero. Demotion/deactivation that would remove the last eligible administrator
+returns `409` with `{"detail": "Cannot remove the last eligible administrator"}`.
+Inactive, pending and rejected administrators do not count. Self-demotion and
+self-deactivation are permitted when another eligible administrator remains.
+Idempotent operations that remove no eligibility are allowed. Missing targets
+return `404`, invalid IDs `422`, ineligible actors `401` with a Bearer challenge,
+and eligible employees `403`, following the existing conventions.
+
+`require_admin()` remains the primary dependency. Every administrative mutation,
+including employee approval/rejection, also uses `require_management_admin()`.
+It captures the authenticated actor ID, rolls back the read-only authentication
+transaction, starts a fresh transaction at READ COMMITTED, and obtains the
+transaction-scoped PostgreSQL advisory lock identified by `CAPI` / `MGMT`.
+It then rereads the actor with identity-map refresh and checks current activation,
+approval and role. A request that lost eligibility while waiting returns `401`;
+an otherwise eligible demoted actor returns `403`. No mutation follows stale
+authorisation. This applies even to repeated actions and to self-management.
+
+Lock order is management advisory lock, actor recheck, then target row lock.
+All six mutation routes use this order. The locked target is refreshed before
+promotion's approval check, so concurrent employee rejection and promotion cannot
+bypass each other. The eligible-admin count and the decision run under the same
+coordination lock and transaction. Changed operations commit before returning;
+errors roll back; unchanged operations roll back without writing. These actions
+hold no locks during password hashing or other unrelated work. User listing is
+read-only and retains its existing request authentication.
+
+The management lock is deliberately separate from bootstrap's `CAPI` / `ADMN`
+lock. Bootstrap only adds an administrator and cannot remove the last eligible
+one. There is no circular lock dependency. The API guarantee covers cooperating
+management operations in the same database/schema using the same key. Direct SQL,
+external account tools or old workers that ignore the protocol are outside the
+guarantee; deploy coordinated mutations together and retire older workers.
+Administrative writes are globally serialised, may wait, and have no automatic
+retry. All mutation service callers must use the coordination dependency/protocol
+before taking target row locks. Requests do not repair externally corrupted
+zero-administrator states; recovery remains a separate controlled process.
+
+Existing unexpired JWTs reflect committed role/activation changes on subsequent
+requests: promotion grants administrator access when active/approved; demotion
+removes that access while retaining employee customer permissions. Deactivation
+blocks protected access. Reactivation can make the same unexpired token usable
+again only if its role/approval are otherwise eligible. No JWTs are issued or
+permanently revoked by these endpoints. Account deletion, password reset/recovery,
+email verification, audit logging, login rate limiting, refresh-token management
+and permanent revocation remain deferred.
 
 ## Search and pagination
 
@@ -668,6 +748,10 @@ failures, validation secrecy, Unicode normalisation and invalid configuration.
 cover Bearer/JWT failures, current account eligibility and role changes, generic
 errors, secret leakage and read-only authentication. It adds no public route.
 Customer regression tests use a shared authenticated administrator client.
+`tests/test_admin_account_management.py` covers independent field transitions,
+last-admin safeguards, old-token behavior, PostgreSQL-blocked self/cross-account
+operations under both READ COMMITTED and REPEATABLE READ session defaults,
+approval/promotion races, stale-actor reauthorisation and rollback/lock release.
 `tests/test_admin_users.py` covers admin listing, filtering and pagination,
 employee decisions, the real authentication/authorisation pipeline, restoration
 of eligibility, rollback/idempotency, and genuine PostgreSQL row-lock contention.
@@ -686,6 +770,7 @@ or mutations, one authentication lookup on DELETE, and OpenAPI security.
 |-- app/
 |   |-- admin/
 |   |   |-- constants.py       # Administrator listing limits
+|   |   |-- dependencies.py    # Coordinated current-actor reauthorisation
 |   |   |-- router.py          # Administrator-only listing and employee decisions
 |   |   |-- schemas.py         # Explicit management responses and validated IDs
 |   |   `-- service.py         # Listing queries and locked approval transactions
@@ -719,6 +804,7 @@ or mutations, one authentication lookup on DELETE, and OpenAPI security.
 |   |-- conftest.py            # Test database configuration
 |   |-- test_registration.py   # Registration and password tests
 |   |-- test_admin_users.py    # Administrator listing and employee approval tests
+|   |-- test_admin_account_management.py # Roles, activation and concurrency safety
 |   |-- test_bootstrap_admin.py # Bootstrap CLI and PostgreSQL concurrency tests
 |   |-- test_login.py          # Login and JWT tests
 |   |-- test_auth_dependencies.py # Current-user dependency tests
