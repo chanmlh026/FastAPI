@@ -3,11 +3,8 @@ import re
 
 import jwt
 
-from app.auth.constants import JWT_ALGORITHM
+from app.auth.constants import JWT_ALGORITHM, MAX_USER_ID
 from app.core.config import JWTConfigurationError
-
-# PostgreSQL users.id is a signed INTEGER (SERIAL).
-_MAX_USER_ID = 2**31 - 1
 
 
 def decode_access_token(token: str, key: bytes) -> int:
@@ -29,9 +26,9 @@ def decode_access_token(token: str, key: bytes) -> int:
     subject = claims["sub"]
     if (
         not isinstance(subject, str)
-        or len(subject) > len(str(_MAX_USER_ID))
+        or len(subject) > len(str(MAX_USER_ID))
         or re.fullmatch(r"[1-9][0-9]*", subject) is None
-        or int(subject) > _MAX_USER_ID
+        or int(subject) > MAX_USER_ID
     ):
         raise jwt.InvalidTokenError()
     return int(subject)
