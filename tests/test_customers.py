@@ -4,7 +4,6 @@ import pytest
 from app.customers.pagination import token_cipher
 from app.core.config import get_environment
 from fastapi import status
-from fastapi.testclient import TestClient
 
 from app.customers.constants import (
     CURSOR_VERSION,
@@ -14,7 +13,6 @@ from app.customers.constants import (
     MAX_PAGE_SIZE,
 )
 from app.customers.models import CustomerModel
-from app.main import app
 
 # -------------------------
 # Test data
@@ -35,8 +33,8 @@ MISSING_CUSTOMER_DATA = [{"name": "Ben"}, {"customer_id": 104}, {}]
 
 
 @pytest.fixture
-def client():
-    return TestClient(app)
+def client(admin_customer_client):
+    return admin_customer_client
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +44,11 @@ def reset_customers(db_session):
     for customer_id, name in EXISTING_CUSTOMERS:
         db_session.add(CustomerModel(customer_id=customer_id, name=name))
 
+    db_session.commit()
+
+    yield
+    db_session.rollback()
+    db_session.query(CustomerModel).delete()
     db_session.commit()
 
 

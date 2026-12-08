@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import get_current_user, require_admin
 from app.customers.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.customers.models import CustomerModel
 from app.customers.pagination import decode_cursor, encode_cursor, token_cipher
@@ -18,7 +19,15 @@ from app.customers.schemas import (
 )
 from app.db.database import get_db
 
-router = APIRouter(prefix="/customers", tags=["customers"],)
+router = APIRouter(
+    prefix="/customers",
+    tags=["customers"],
+    dependencies=[Depends(get_current_user)],
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"description": "Could not validate credentials"},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Service unavailable"},
+    },
+)
 
 DatabaseSession = Annotated[Session, Depends(get_db)]
 
@@ -134,10 +143,14 @@ def update_customer(
     return database_customer
 
 
-@router.delete("/{customer_id}")
+@router.delete(
+    "/{customer_id}",
+    dependencies=[Depends(require_admin)],
+    responses={status.HTTP_403_FORBIDDEN: {"description": "Permission denied"}},
+)
 def delete_customer(customer_id: CustomerID, db: DatabaseSession):
     """
-    Delete a customer.
+    Delete a customer. Requires an active, approved administrator.
     """
     database_customer = get_customer_or_404(customer_id, db)
 

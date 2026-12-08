@@ -247,7 +247,16 @@ available at:
 | `GET` | `/customers/{customer_id}` | Get one customer |
 | `POST` | `/customers` | Create a customer |
 | `PATCH` | `/customers/{customer_id}` | Update a customer's name |
-| `DELETE` | `/customers/{customer_id}` | Delete a customer |
+| `DELETE` | `/customers/{customer_id}` | Delete a customer (administrator only) |
+
+All customer endpoints require `Authorization: Bearer <signed-jwt>` from an
+active, approved database account. Registration and login remain public.
+
+| Customer operation | Employee | Administrator |
+| --- | --- | --- |
+| List, search and view | Allowed | Allowed |
+| Create and update | Allowed | Allowed |
+| Delete | Forbidden (403) | Allowed |
 
 Customer IDs must be integers from 1 through 2,147,483,647. Names are trimmed,
 must contain at least one non-whitespace character, and may be at most 50
@@ -257,6 +266,7 @@ Create a customer:
 
 ```http
 POST /customers
+Authorization: Bearer <signed-jwt>
 Content-Type: application/json
 
 {
@@ -269,6 +279,7 @@ Update a customer:
 
 ```http
 PATCH /customers/104
+Authorization: Bearer <signed-jwt>
 Content-Type: application/json
 
 {
@@ -396,8 +407,8 @@ Responses use `Cache-Control: no-store` and `Pragma: no-cache`. JWTs are signed,
 not encrypted; their claims are readable. Any token consumer must explicitly
 verify the HS256 signature, required claims, and expiration.
 
-Customer endpoints are **not JWT-protected** yet. Protection and administrator
-role enforcement remain deferred to Milestone 4 Task 2. Approval management
+All customer endpoints now require JWT authentication; deletion additionally
+requires the current database role to be administrator. Approval management
 endpoints, administrator bootstrap/management, audit logging, login rate
 limiting, notifications, refresh tokens, logout, revocation and email verification
 are also deferred. Unicode email and direct-write normalisation
@@ -409,10 +420,9 @@ verification uses about 64 MiB).
 
 ## Reusable Bearer authentication
 
-`app.auth.dependencies.get_current_user` is implemented for future protected
-routes using `Annotated[UserModel, Depends(get_current_user)]`. No production
-endpoint consumes it yet, and registration and login retain their existing
-contracts. Clients of routes that adopt it will send:
+`app.auth.dependencies.get_current_user` protects the entire customer router
+through FastAPI dependency injection. Registration and login retain their
+existing public contracts. Customer requests must send:
 
 ```http
 Authorization: Bearer <signed-jwt>
@@ -444,12 +454,30 @@ JWT configuration validation is reused; configuration failures return generic
 failures remain server errors, rather than invalid-credential responses. Login
 continues to use its separate `401 Invalid credentials` response.
 
+The reusable `require_admin` dependency depends on `get_current_user` and checks
+`UserRole.ADMIN` before DELETE accesses customer data. An authenticated, approved
+employee receives `403` with `{"detail": "Permission denied"}` and no Bearer
+challenge. Authentication failures still return `401`, including on DELETE.
+FastAPI caches the shared authentication dependency within each request, so
+router authentication and the administrator check use one account lookup.
+Promoting an employee permits deletion with the same unexpired JWT; demoting an
+administrator blocks it on the next request after the change is committed.
+Eligibility and role checks run before customer reads and writes. Authorised
+customer success responses, validation, duplicate-ID handling, search and cursor
+pagination retain their existing behavior. OpenAPI advertises Bearer security
+for every customer operation; Swagger UI's Authorize control accepts the token.
+
+There are no administrator bootstrap, approval, role-management or account
+activation endpoints yet. Such management and audit features remain future work;
+public registration cannot grant approval or administrator privileges.
+
 ## Search and pagination
 
 Search performs a case-insensitive substring match on customer names:
 
 ```http
 GET /customers?q=Mary&page_size=20
+Authorization: Bearer <signed-jwt>
 ```
 
 Surrounding whitespace in `q` is ignored. Omitting `q`, or passing a blank
@@ -508,6 +536,11 @@ failures, validation secrecy, Unicode normalisation and invalid configuration.
 `tests/test_auth_dependencies.py` uses a private test-only FastAPI application to
 cover Bearer/JWT failures, current account eligibility and role changes, generic
 errors, secret leakage and read-only authentication. It adds no public route.
+Customer regression tests use a shared authenticated administrator client.
+`tests/test_customer_security.py` exercises the full employee/administrator
+permission matrix with real JWTs and PostgreSQL account records, committed
+account/role changes, failure responses, absence of unauthorised customer access
+or mutations, one authentication lookup on DELETE, and OpenAPI security.
 
 ## Project structure
 
@@ -516,7 +549,7 @@ errors, secret leakage and read-only authentication. It adds no public route.
 |-- app/
 |   |-- auth/
 |   |   |-- constants.py       # Auth limits, index name and JWT algorithm
-|   |   |-- dependencies.py    # Bearer authentication and current database user
+|   |   |-- dependencies.py    # Bearer authentication, current user and admin check
 |   |   |-- models.py          # SQLAlchemy user model
 |   |   |-- passwords.py       # Argon2id hashing and verification
 |   |   |-- router.py          # Registration and login HTTP endpoints
@@ -543,6 +576,7 @@ errors, secret leakage and read-only authentication. It adds no public route.
 |   |-- test_registration.py   # Registration and password tests
 |   |-- test_login.py          # Login and JWT tests
 |   |-- test_auth_dependencies.py # Current-user dependency tests
+|   |-- test_customer_security.py # Customer authentication and role permissions
 |   `-- test_customers.py      # API tests
 |-- .env                       # Local application configuration
 |-- .env.test                  # Local test configuration

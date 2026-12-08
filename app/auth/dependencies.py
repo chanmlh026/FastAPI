@@ -6,7 +6,7 @@ from jwt import InvalidTokenError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.constants import ApprovalStatus
+from app.auth.constants import ApprovalStatus, UserRole
 from app.auth.models import UserModel
 from app.auth.tokens import decode_access_token
 from app.core.config import JWTConfigurationError, get_jwt_configuration
@@ -51,4 +51,13 @@ def get_current_user(
         or user.approval_status != ApprovalStatus.APPROVED
     ):
         raise unauthorized
+    return user
+
+
+def require_admin(
+    user: Annotated[UserModel, Depends(get_current_user)],
+) -> UserModel:
+    """Authorize administrators using the authenticated user's current database role."""
+    if user.role != UserRole.ADMIN:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Permission denied")
     return user
