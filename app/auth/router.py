@@ -1,8 +1,11 @@
-from typing import Annotated
+from fastapi import APIRouter, HTTPException, Response, status
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy.orm import Session
-
+from app.auth.constants import (
+    AUTHENTICATION_UNAVAILABLE,
+    EMAIL_ALREADY_REGISTERED,
+    INVALID_CREDENTIALS,
+)
+from app.auth.errors import unauthenticated
 from app.auth.schemas import TokenResponse, UserCreate, UserLogin, UserResponse
 from app.auth.service import (
     EmailAlreadyRegistered,
@@ -11,7 +14,7 @@ from app.auth.service import (
     register_user,
 )
 from app.core.config import JWTConfigurationError
-from app.db.database import get_db
+from app.db.dependencies import DatabaseSession
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -20,15 +23,15 @@ router = APIRouter(prefix="/auth", tags=["auth"])
     "/register",
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
-    responses={status.HTTP_409_CONFLICT: {"description": "Email already registered"}},
+    responses={status.HTTP_409_CONFLICT: {"description": EMAIL_ALREADY_REGISTERED}},
 )
-def register(user: UserCreate, db: Annotated[Session, Depends(get_db)]):
+def register(user: UserCreate, db: DatabaseSession):
     """Create a pending employee. Email uniqueness is case-insensitive; no token is issued."""
     try:
         return register_user(db, user)
     except EmailAlreadyRegistered:
         raise HTTPException(
-            status.HTTP_409_CONFLICT, "Email already registered"
+            status.HTTP_409_CONFLICT, EMAIL_ALREADY_REGISTERED
         ) from None
 
 
@@ -36,29 +39,25 @@ def register(user: UserCreate, db: Annotated[Session, Depends(get_db)]):
     "/login",
     response_model=TokenResponse,
     responses={
-        status.HTTP_401_UNAUTHORIZED: {"description": "Invalid credentials"},
+        status.HTTP_401_UNAUTHORIZED: {"description": INVALID_CREDENTIALS},
         status.HTTP_503_SERVICE_UNAVAILABLE: {
-            "description": "Authentication unavailable"
+            "description": AUTHENTICATION_UNAVAILABLE
         },
     },
 )
 def login(
     credentials: UserLogin,
-    db: Annotated[Session, Depends(get_db)],
+    db: DatabaseSession,
     response: Response,
 ):
-    """Issue an HS256 token to an active, approved user. No customer protection yet."""
+    """Issue a JWT signed using HS256 to an active, approved user."""
     try:
         token = login_user(db, credentials)
     except InvalidCredentials:
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            "Invalid credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        ) from None
+        raise unauthenticated(INVALID_CREDENTIALS) from None
     except JWTConfigurationError:
         raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "Authentication unavailable"
+            status.HTTP_503_SERVICE_UNAVAILABLE, AUTHENTICATION_UNAVAILABLE
         ) from None
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"

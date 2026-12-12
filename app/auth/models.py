@@ -18,6 +18,8 @@ class UserModel(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     email: Mapped[str] = mapped_column(String(MAX_EMAIL_LENGTH), nullable=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    # Administratively enabled, not a login-session indicator. Authentication
+    # also requires approval_status == approved.
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=true()
     )

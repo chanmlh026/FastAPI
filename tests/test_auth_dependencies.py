@@ -25,6 +25,7 @@ from app.core.config import (
     get_jwt_configuration,
 )
 from app.db.database import get_db
+from app.db.dependencies import DatabaseSession
 from tests.conftest import override_get_db, test_engine
 
 _TEMPORAL_OFFSET = timedelta(minutes=5)
@@ -88,6 +89,34 @@ def token(user):
 
 def headers(token):
     return {"Authorization": f"Bearer {token}"}
+
+
+def test_shared_database_dependency_reuses_overridden_session(
+    private_app, user, token, monkeypatch
+):
+    sessions = []
+
+    def observed_get_db():
+        for db in override_get_db():
+            sessions.append(db)
+            yield db
+
+    monkeypatch.setitem(private_app.dependency_overrides, get_db, observed_get_db)
+
+    @private_app.get("/shared-session")
+    def shared_session(
+        db: DatabaseSession,
+        current_user: Annotated[UserModel, Depends(get_current_user)],
+    ):
+        assert current_user in db
+        assert db is sessions[0]
+        return {"id": current_user.id}
+
+    with TestClient(private_app) as client:
+        response = client.get("/shared-session", headers=headers(token))
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == {"id": user.id}
+    assert len(sessions) == 1
 
 
 def assert_unauthorized(response):

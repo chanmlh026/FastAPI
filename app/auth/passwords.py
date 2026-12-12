@@ -13,4 +13,5 @@ def verify_password(password: str, password_hash: str) -> bool:
     try:
         return _hasher.verify(password_hash, password)
     except VerificationError, InvalidHashError:
+        # VerificationError also covers VerifyMismatchError (incorrect password).
         return False
