@@ -32,7 +32,10 @@ class UserCreate(BaseModel):
     password: SecretStr = Field(
         min_length=MIN_PASSWORD_LENGTH,
         max_length=MAX_PASSWORD_LENGTH,
-        description="15–128 characters, including spaces and Unicode; never trimmed.",
+        description=(
+            f"{MIN_PASSWORD_LENGTH}–{MAX_PASSWORD_LENGTH} characters, "
+            "including spaces and Unicode; never trimmed."
+        ),
     )
 
 

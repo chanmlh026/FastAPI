@@ -4,6 +4,9 @@ from enum import StrEnum
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 1000
 
+USER_NOT_FOUND = "User not found"
+EMPLOYEE_APPROVAL_REQUIRED = "Only employee approval can be changed"
+
 
 class AccountAction(StrEnum):
     PROMOTE = "promote"

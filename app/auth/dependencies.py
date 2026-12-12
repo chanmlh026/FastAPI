@@ -4,39 +4,34 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
 from sqlalchemy import select
-from sqlalchemy.orm import Session
 
-from app.auth.constants import ApprovalStatus, UserRole
+from app.auth.constants import AUTHENTICATION_UNAVAILABLE, ApprovalStatus, UserRole
+from app.auth.errors import forbidden, unauthenticated
 from app.auth.models import UserModel
 from app.auth.tokens import decode_access_token
 from app.core.config import JWTConfigurationError, get_jwt_configuration
-from app.db.database import get_db
+from app.db.dependencies import DatabaseSession
 
 _bearer = HTTPBearer(auto_error=False)
 
 
 def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
-    db: Annotated[Session, Depends(get_db)],
+    db: DatabaseSession,
 ) -> UserModel:
     """Authenticate an active, approved database user; roles remain database-backed."""
-    unauthorized = HTTPException(
-        status.HTTP_401_UNAUTHORIZED,
-        "Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
     if credentials is None:
-        raise unauthorized
+        raise unauthenticated()
     try:
         key, _ = get_jwt_configuration()
     except JWTConfigurationError:
         raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, "Authentication unavailable"
+            status.HTTP_503_SERVICE_UNAVAILABLE, AUTHENTICATION_UNAVAILABLE
         ) from None
     try:
         user_id = decode_access_token(credentials.credentials, key)
     except InvalidTokenError:
-        raise unauthorized from None
+        raise unauthenticated() from None
 
     # Refresh even an existing identity-map entry and never flush pending writes.
     with db.no_autoflush:
@@ -50,7 +45,7 @@ def get_current_user(
         or not user.is_active
         or user.approval_status != ApprovalStatus.APPROVED
     ):
-        raise unauthorized
+        raise unauthenticated()
     return user
 
 
@@ -59,5 +54,5 @@ def require_admin(
 ) -> UserModel:
     """Authorize administrators using the authenticated user's current database role."""
     if user.role != UserRole.ADMIN:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Permission denied")
+        raise forbidden()
     return user

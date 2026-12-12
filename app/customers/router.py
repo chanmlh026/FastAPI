@@ -7,6 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth.constants import (
+    CREDENTIALS_VALIDATION_ERROR,
+    PERMISSION_DENIED,
+)
 from app.auth.dependencies import get_current_user, require_admin
 from app.customers.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from app.customers.models import CustomerModel
@@ -18,33 +22,30 @@ from app.customers.schemas import (
     CustomerResponse,
     ListCustomersResponse,
 )
-from app.db.database import get_db
+from app.db.dependencies import DatabaseSession
 
 router = APIRouter(
     prefix="/customers",
     tags=["customers"],
     dependencies=[Depends(get_current_user)],
     responses={
-        status.HTTP_401_UNAUTHORIZED: {"description": "Could not validate credentials"},
+        status.HTTP_401_UNAUTHORIZED: {"description": CREDENTIALS_VALIDATION_ERROR},
         status.HTTP_503_SERVICE_UNAVAILABLE: {"description": "Service unavailable"},
     },
 )
 
-DatabaseSession = Annotated[Session, Depends(get_db)]
 _CUSTOMER_PRIMARY_KEY_CONSTRAINT = "customers_pkey"
 
 
 def validate_page_size(value: str | int) -> int:
     try:
         size = int(value)
+        if size < 0:
+            raise ValueError
     except ValueError:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "page_size must be a nonnegative integer"
         ) from None
-    if size < 0:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "page_size must be a nonnegative integer"
-        )
     return min(size or DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE)
 
 
@@ -154,7 +155,7 @@ def update_customer(
 @router.delete(
     "/{customer_id}",
     dependencies=[Depends(require_admin)],
-    responses={status.HTTP_403_FORBIDDEN: {"description": "Permission denied"}},
+    responses={status.HTTP_403_FORBIDDEN: {"description": PERMISSION_DENIED}},
 )
 def delete_customer(customer_id: CustomerID, db: DatabaseSession):
     """

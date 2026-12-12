@@ -552,6 +552,9 @@ only `id`, `email`, `role`, `approval_status`, `is_active` and timezone-aware
 `created_at`. Password hashes, JWTs and secrets are never returned. The listing
 query selects only these management fields.
 
+`is_active` means the account is administratively enabled; it does not indicate
+an active login session. Authentication also requires an approved account.
+
 Users are ordered by ascending ID. Page size defaults to 50 (also for zero),
 is capped at 1,000, and must be a nonnegative integer. If `next_after_id` is not
 null, pass it as `after_id` for the next page, keeping the filter unchanged:
@@ -793,7 +796,8 @@ or mutations, one authentication lookup on DELETE, and OpenAPI security.
 |   |   |-- router.py          # Customer endpoints
 |   |   `-- schemas.py         # Request and response models
 |   |-- db/
-|   |   `-- database.py        # Database engine and sessions
+|   |   |-- database.py        # Database engine and sessions
+|   |   `-- dependencies.py    # Shared request-scoped DatabaseSession alias
 |   `-- main.py                # FastAPI application
 |-- sql/
 |   |-- create_users.sql       # Additive users table setup

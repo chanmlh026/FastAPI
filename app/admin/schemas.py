@@ -15,7 +15,12 @@ class AdminUserResponse(BaseModel):
     email: str
     role: UserRole
     approval_status: ApprovalStatus
-    is_active: bool
+    is_active: bool = Field(
+        description=(
+            "Whether the account is administratively enabled, not whether a login "
+            "session exists. Authentication also requires approved status."
+        )
+    )
     created_at: datetime
 
 

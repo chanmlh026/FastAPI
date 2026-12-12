@@ -3,7 +3,13 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.admin.constants import AccountAction, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.admin.constants import (
+    AccountAction,
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE_SIZE,
+    USER_NOT_FOUND,
+    EMPLOYEE_APPROVAL_REQUIRED,
+)
 from app.admin.dependencies import require_management_admin
 from app.admin.schemas import AdminUserResponse, ListUsersResponse, UserID
 from app.admin.service import (
@@ -14,26 +20,30 @@ from app.admin.service import (
     change_employee_approval,
     list_users,
 )
-from app.auth.constants import ApprovalStatus
+from app.auth.constants import (
+    ApprovalStatus,
+    CREDENTIALS_VALIDATION_ERROR,
+    PERMISSION_DENIED,
+    AUTHENTICATION_UNAVAILABLE,
+)
 from app.auth.dependencies import require_admin
-from app.db.database import get_db
+from app.db.dependencies import DatabaseSession
 
 router = APIRouter(
     prefix="/admin/users",
     tags=["admin"],
     dependencies=[Depends(require_admin)],
     responses={
-        status.HTTP_401_UNAUTHORIZED: {"description": "Could not validate credentials"},
-        status.HTTP_403_FORBIDDEN: {"description": "Permission denied"},
+        status.HTTP_401_UNAUTHORIZED: {"description": CREDENTIALS_VALIDATION_ERROR},
+        status.HTTP_403_FORBIDDEN: {"description": PERMISSION_DENIED},
         status.HTTP_503_SERVICE_UNAVAILABLE: {
-            "description": "Authentication unavailable"
+            "description": AUTHENTICATION_UNAVAILABLE
         },
     },
 )
-DatabaseSession = Annotated[Session, Depends(get_db)]
 _DECISION_RESPONSES = {
-    status.HTTP_404_NOT_FOUND: {"description": "User not found"},
-    status.HTTP_409_CONFLICT: {"description": "Only employee approval can be changed"},
+    status.HTTP_404_NOT_FOUND: {"description": USER_NOT_FOUND},
+    status.HTTP_409_CONFLICT: {"description": EMPLOYEE_APPROVAL_REQUIRED},
 }
 
 
@@ -61,10 +71,10 @@ def _change_approval(
     try:
         return change_employee_approval(db, user_id, approval_status)
     except UserNotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found") from None
+        raise HTTPException(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND) from None
     except EmployeeRequired:
         raise HTTPException(
-            status.HTTP_409_CONFLICT, "Only employee approval can be changed"
+            status.HTTP_409_CONFLICT, EMPLOYEE_APPROVAL_REQUIRED
         ) from None
 
 
@@ -96,13 +106,13 @@ def _manage_account(
     try:
         return change_account(db, user_id, action)
     except UserNotFound:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found") from None
+        raise HTTPException(status.HTTP_404_NOT_FOUND, USER_NOT_FOUND) from None
     except AccountConflict as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
 
 
 _ACCOUNT_RESPONSES = {
-    status.HTTP_404_NOT_FOUND: {"description": "User not found"},
+    status.HTTP_404_NOT_FOUND: {"description": USER_NOT_FOUND},
     status.HTTP_409_CONFLICT: {
         "description": "Invalid transition or last eligible administrator"
     },
